@@ -182,10 +182,10 @@ capture transaction can request a separate JTAG TCK. The installed
 `programmer_cli` help reports a 2.5 MHz default, although a GUI may retain a
 15 MHz selection.
 
-The current BL702 bridge consumes FTDI MPSSE `0x86` clock-divisor commands but
-does not yet apply the divisor to its GPIO bit-banger. Therefore selecting
-15 MHz does not make the physical TCK 15 MHz, but it still changes the host
-MPSSE stream and timing assumptions. On the Tang Nano 9K fixture, 15 MHz SRAM
+The BL702 bridge parses FTDI MPSSE `0x86` clock-divisor commands and paces its
+GPIO bit-banger accordingly (capped at a minimum of ~100 kHz so slow bursts do
+not starve USB interrupts). Selecting 15 MHz still caps at the bit-banger's
+maximum rate, and changes the host MPSSE stream and timing assumptions. On the Tang Nano 9K fixture, 15 MHz SRAM
 downloads passed with both WinUSB and FT2CH, and GAO capture passed through
 FT2CH. The `gao_sh` WinUSB capture backend timed out after successful GAO
 bitstream downloads at both 1 MHz and 15 MHz, so that capture issue is not

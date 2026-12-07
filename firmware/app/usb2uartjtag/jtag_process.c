@@ -55,9 +55,21 @@
     } \
 } while (0)
 
-/* GPIO access itself provides the ordinary shift pacing. */
-#define MPSSE_DELAY_LOW()  do { } while (0)
-#define MPSSE_DELAY_HIGH() do { } while (0)
+static uint32_t mpsse_clk_div __attribute__((section(".tcm_data"))) = 0;
+static uint32_t mpsse_clk_delay_loops __attribute__((section(".tcm_data"))) = 0;
+static volatile bool jtag_rx_paused __attribute__((section(".tcm_data"))) = false;
+
+static inline __attribute__((always_inline)) void mpsse_half_period_delay(void)
+{
+    uint32_t loops = mpsse_clk_delay_loops;
+    while (loops--) {
+        __asm volatile("nop" ::: "memory");
+    }
+}
+
+/* Pace TCK half-periods from the MPSSE 0x86 clock divisor. */
+#define MPSSE_DELAY_LOW()  mpsse_half_period_delay()
+#define MPSSE_DELAY_HIGH() mpsse_half_period_delay()
 #define MPSSE_MSB_DATA_SETUP_DELAY() do { } while (0)
 
 #define TMS_HIGH ((*(volatile uint32_t *)0x40000188) |= (1 << TMS_PIN))
@@ -86,8 +98,10 @@
 #define MPSSE_NO_OP_1           9
 #define MPSSE_NO_OP_2           10
 #define MPSSE_TRANSMIT_BYTE_MSB 11
+#define MPSSE_CLK_DIV_L         12
+#define MPSSE_CLK_DIV_H         13
 
-#define JTAG_TX_BUFFER_SIZE (1 * 1024)
+#define JTAG_TX_BUFFER_SIZE (4 * 1024)
 #define JTAG_RX_BUFFER_SIZE (4 * 1024)
 #define JTAG_USB_MAX_PACKET_SIZE (64)
 
@@ -152,6 +166,12 @@ void jtag_mpsse_reset(void)
     jtag_rx_len = 0;
     jtag_rx_pos = 0;
     jtag_received_flag = false;
+    mpsse_clk_div = 0;
+    mpsse_clk_delay_loops = 0;
+    if (jtag_rx_paused) {
+        jtag_rx_paused = false;
+        usbd_ep_read(0x02, NULL, 0, NULL);
+    }
 #if MPSSE_GOWIN_PROGRAM_TRANSFER_BATCH
     mpsse_gowin_rx_collecting = false;
     mpsse_gowin_rx_ready = false;
@@ -413,6 +433,14 @@ ATTR_CLOCK_SECTION void jtag_process(void)
     volatile uint32_t *pio = (volatile uint32_t *)0x40000180;
 
     if (!jtag_received_flag) {
+        if (jtag_rx_paused && Ring_Buffer_Get_Empty_Length(&jtag_tx_rb) >= 512) {
+            cpu_global_irq_disable();
+            if (jtag_rx_paused) {
+                jtag_rx_paused = false;
+                usbd_ep_read(0x02, NULL, 0, NULL);
+            }
+            cpu_global_irq_enable();
+        }
         return;
     }
 #if MPSSE_GOWIN_PROGRAM_TRANSFER_BATCH
@@ -465,8 +493,8 @@ process_next_mpsse_byte:
                         jtag_rx_pos++;
                         break;
 
-                    case 0x86: /* 调速，暂时不支持 */
-                        mpsse_status = MPSSE_NO_OP_1;
+                    case 0x86: /* Set TCK clock divisor: TCK = 6MHz / (1 + div) */
+                        mpsse_status = MPSSE_CLK_DIV_L;
                         jtag_rx_pos++;
                         break;
 
@@ -882,6 +910,23 @@ process_next_mpsse_byte:
                 //__asm volatile ("nop":::"memory");
                 break;
 
+            case MPSSE_CLK_DIV_L:
+                mpsse_clk_div = jtag_rx_buffer[jtag_rx_pos];
+                mpsse_status = MPSSE_CLK_DIV_H;
+                jtag_rx_pos++;
+                break;
+
+            case MPSSE_CLK_DIV_H:
+                mpsse_clk_div |= ((uint32_t)jtag_rx_buffer[jtag_rx_pos] << 8);
+                /* Cap divisor at 59 (~100 kHz) so a 64-byte burst cannot starve USB interrupts. */
+                if (mpsse_clk_div > 59U) {
+                    mpsse_clk_div = 59U;
+                }
+                mpsse_clk_delay_loops = mpsse_clk_div * 3U;
+                mpsse_status = MPSSE_IDLE;
+                jtag_rx_pos++;
+                break;
+
             case MPSSE_NO_OP_1:
                 jtag_rx_pos++;
                 mpsse_status = MPSSE_NO_OP_2;
@@ -907,7 +952,11 @@ process_next_mpsse_byte:
             jtag_rx_len = 0;
             mpsse_gowin_rx_ready = false;
 #endif
-            usbd_ep_read(0x02, NULL, 0, NULL);
+            if (Ring_Buffer_Get_Empty_Length(&jtag_tx_rb) >= 256) {
+                usbd_ep_read(0x02, NULL, 0, NULL);
+            } else {
+                jtag_rx_paused = true;
+            }
         }
     }
 #if MPSSE_GOWIN_PROGRAM_TRANSFER_BATCH
